@@ -1,0 +1,14 @@
+*.suo
+*.user
+.vs/
+.idea/
+.vscode/
+[Bb]in/
+[Oo]bj/
+_UpgradeReport_Files/
+[Pp]ackages/
+
+Thumbs.db
+Desktop.ini
+.DS_Store
+radar_log.txt

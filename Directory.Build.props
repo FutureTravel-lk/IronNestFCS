@@ -1,0 +1,9 @@
+<Project>
+
+    <!-- 游戏目录根：本目录树下所有项目自动继承，统一用于 HintPath 引用与部署目标复制。
+         只改这一处即可，避免在多个 csproj 里重复硬编码。 -->
+    <PropertyGroup>
+        <GameDir>G:\SteamLibrary\steamapps\common\Iron Nest Heavy Turret Simulator</GameDir>
+    </PropertyGroup>
+
+</Project>

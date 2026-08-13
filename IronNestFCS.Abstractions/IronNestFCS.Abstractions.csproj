@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>net6.0</TargetFramework>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <AssemblyName>IronNestFCS.Abstractions</AssemblyName>
+        <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    </PropertyGroup>
+
+    <!-- 构建产物同时复制到 UserLibs/：Host 与 Logic 运行时都从 UserLibs 解析这一份接口 dll，
+         保证宿主与逻辑共用同一份接口（两处 ProjectReference 均 Private=false，不会各自复制）。 -->
+    <Target Name="CopyToUserLibs" AfterTargets="Build">
+        <Copy SourceFiles="$(TargetDir)$(TargetName).dll"
+              DestinationFolder="$(GameDir)\UserLibs"
+              SkipUnchangedFiles="true" />
+    </Target>
+
+</Project>

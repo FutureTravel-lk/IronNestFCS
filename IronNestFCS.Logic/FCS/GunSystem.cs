@@ -1,0 +1,341 @@
+using System.Collections;
+using Il2Cpp;
+using Il2CppTMPro;
+using MelonLoader;
+using UnityEngine;
+
+namespace IronNestFCS.Logic.FCS;
+
+public enum BulletType
+{
+    AP = 1,
+    APHE = 2,
+    ATMC = 3,
+    CLMN = 4,
+    CYAN = 5,
+    DRIL = 6,
+    EQKE = 7,
+    FLCH = 8,
+    HCHE = 9,
+    HE = 10,
+    INCN = 11,
+    LE = 12,
+    PCLM = 13,
+    PHGN = 14,
+    PRPG = 15,
+    SMK = 16,
+    STAR = 17,
+    TEAR = 18,
+    THRM = 19,
+    WP = 20,
+}
+
+public class GunSystem
+{
+    private const float MinimumPostShotRecoverySeconds = 13f;
+
+    private string _surfix = "";
+
+    private CylinderShellSelector? shellSelector;
+
+    private readonly List<string?> bullets = new();
+    private string? _lastBulletsLog;
+    private LookAtTarget? nextBulletButton;
+    private LookAtTarget? loadBulletButton;
+    private readonly List<LookAtTarget> powderButtons = new();
+    private LookAtTarget? loadPowderButton;
+    private GunController? gunController;
+    private ArtilleryReloadController? reloadController;
+    private LinearSliderInteractable? elevationLever;
+    private OdometerDisplay? remainingCharges;
+
+    // "Shell ID" 场景文本对象，用于显示当前膛内弹种。
+    private TextMeshPro? shellId;
+
+    public bool TryBind(string surfix)
+    {
+        _surfix = surfix;
+
+        var gunSystem = GameObject.Find("Gun System " + surfix).transform;
+        var reloadingConsole = gunSystem.Find("--Reloading Console");
+        if (reloadingConsole == null)
+        {
+            MelonLogger.Error($"[FCS] GunSystem {surfix}: Can't find --Reloading Console");
+            return false;
+        }
+
+        remainingCharges = reloadingConsole.GetComponentInChildren<OdometerDisplay>();
+
+        nextBulletButton =
+            reloadingConsole.Find("Universal Button Move Cylinder")
+                .GetComponent<LookAtTarget>();
+        shellSelector = gunSystem.GetComponentInChildren<CylinderShellSelector>();
+
+        shellId = GameObject.Find("Shell ID " + surfix)
+            .GetComponent<TextMeshPro>();
+        var loadShell = reloadingConsole.FindChild("Universal Button Load shell Rammer");
+        if (loadShell == null)
+        {
+            MelonLogger.Error($"[FCS] GunSystem {surfix}: Can't find Universal Button Load shell Rammer");
+            return false;
+        }
+        loadBulletButton = loadShell.GetComponent<LookAtTarget>();
+
+        var powderController = reloadingConsole.Find("PowderChargeController");
+        for (var i = 0; i < powderController.childCount; ++i)
+        {
+            var child = powderController.GetChild(i);
+            if (!child.name.StartsWith("Button Dispencer")) continue;
+            var button = child.GetComponent<LookAtTarget>();
+            if (button == null)
+            {
+                MelonLogger.Error($"[FCS] GunSystem {surfix}: Found {child.name} but lack of LookAtTarget Component");
+                return false;
+            }
+            powderButtons.Add(button);
+        }
+
+        loadPowderButton = reloadingConsole.FindChild("Universal Button Charge Rammer (1)").GetComponent<LookAtTarget>();
+        gunController = GameObject.Find("Gun" + surfix).GetComponent<GunController>();
+        reloadController = gunController?.artilleryReloadController;
+        elevationLever = GameObject.Find(".Elevation Lever Baseplate")?.transform.FindChild(".Elevation Lever " + surfix)
+            .GetComponent<LinearSliderInteractable>();
+        return true;
+    }
+
+    public bool CanFire()
+    {
+        return gunController != null && gunController.CanFire;
+    }
+
+    public IEnumerator SetElevation(float elevation)
+    {
+        if (elevationLever == null || gunController == null)
+        {
+            MelonLogger.Error($"[FCS] GunSystem {_surfix}: Elevation lever or gun controller unbound");
+            yield break;
+        }
+        elevationLever.SetSliderValue(elevation);
+        yield return new WaitForSeconds(0.1f);
+        // 无进展检测:慢速瞄准(仰角一直在动)可以等任意久;只有连续一段时间
+        // 仰角几乎无变化(判定卡死)才放弃,避免无限等待与后续超时误杀。
+        var lastElevation = gunController.CurrentElevation;
+        var stagnantFor = 0f;
+        const float stagnationThreshold = 10f; // 秒
+        const float progressEpsilon = 0.2f;    // 度
+        while (!Mathf.Approximately(gunController.CurrentElevation, elevation))
+        {
+            elevationLever.SetSliderValue(elevation);
+            var current = gunController.CurrentElevation;
+
+            if (Mathf.Abs(current - lastElevation) < progressEpsilon)
+            {
+                stagnantFor += 1f;
+                if (stagnantFor >= stagnationThreshold)
+                {
+                    MelonLogger.Error($"[FCS] GunSystem {_surfix}: 升仰角无进展 {stagnantFor:F0}s，" +
+                                      $"当前 {current:F2}° 目标 {elevation:F2}°，放弃本次瞄准。");
+                    yield break;
+                }
+            }
+            else
+            {
+                stagnantFor = 0f;
+            }
+            lastElevation = current;
+            yield return new WaitForSeconds(1f);
+        }
+    }
+
+    public string? BulletInChamber()
+    {
+        return gunController?.ChamberedShellBlueprint?.shellDefinition?.ShellId.Replace("PLCM", "PCLM");
+    }
+
+    public bool IsChamberEmpty()
+    {
+        return BulletInChamber() == null;
+    }
+
+    private void RefreshBullets()
+    {
+        bullets.Clear();
+        if (shellSelector == null) return;
+        foreach (var shell in shellSelector.bullets)
+        {
+            bullets.Add(shell?.GetComponent<ShellBlueprint>()?.shellDefinition?.ShellId.Replace("PLCM", "PCLM"));
+        }
+        var log = string.Join(", ", bullets);
+        if (log != _lastBulletsLog)
+        {
+            _lastBulletsLog = log;
+            MelonLogger.Msg($"[FCS] GunSystem {_surfix}: Cylinder bullets: {log}");
+        }
+    }
+
+    public void NextBullet()
+    {
+        if (nextBulletButton == null)
+        {
+            MelonLogger.Error($"[FCS] GunSystem {_surfix}: NextBulletButton unbound");
+        }
+        MelonLogger.Msg("[GunSystem] NextBullet");
+        nextBulletButton!.OnClickDown();
+    }
+
+    // 正式版的装填状态索引是数据驱动的，空闲时可能处于不同的 CurrentStateIndex，
+    // 因此不把某个固定索引当作“可装填”。只依据控制器实际的 working、炮闩锁定和炮管运动状态判断。
+    private IEnumerator WaitForReloadReady()
+    {
+        while (gunController != null)
+        {
+            var mechanismReady = reloadController == null || !reloadController.working;
+            var breechReady = !gunController.ExternalReloadLoweringLocked;
+            var motionReady = gunController.elevationChangeVelocity == 0;
+            if (mechanismReady && breechReady && motionReady)
+                yield break;
+
+            yield return new WaitForSeconds(0.1f);
+        }
+    }
+
+    // 装填指定弹种：先把弹仓转到目标弹，再按装填。转弹仓每步之间要等 1 秒
+    // （游戏有转动动画/物理）。返回 IEnumerator，调用方用 yield return 等待它跑完。
+    // 必须走协程而非 async：continuation 要留在主线程才能安全访问 IL2CPP 对象。
+    public IEnumerator LoadBullet(BulletType type)
+    {
+        // 上一发的退壳/炮闩/复位机构可能仍在工作。先等待真实机构状态空闲，
+        // 再开始下一轮弹仓和推弹操作，避免连续射击时过早点击后续控件。
+        yield return WaitForReloadReady();
+
+        RefreshBullets();
+        var index = bullets.IndexOf(type.ToString());
+        if (index == -1)
+        {
+            MelonLogger.Error($"[FCS] GunSystem {_surfix}: " +
+                              $"No {type} available in cylinder, current bullets: {string.Join(", ", bullets)}");
+            yield break;
+        }
+
+        for (var i = 0; i < bullets.Count; ++i)
+        {
+            if (bullets[0] == type.ToString())
+            {
+                break;
+            }
+            ;
+            NextBullet();
+            yield return new WaitForSeconds(1.5f);
+            RefreshBullets();
+        }
+        if (bullets[0] != type.ToString())
+        {
+            MelonLogger.Error($"[FCS] GunSystem {_surfix}: Can't find {type} after rotation, " +
+                              $"current: {string.Join(", ", bullets)}");
+            yield break;
+        }
+
+        yield return WaitForReloadReady();
+        yield return FcsSceneInteractor.WaitAndClick(loadBulletButton!);
+    }
+
+    private IEnumerator SelectPowder(int count)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            // 装药按钮引用可能因 reload 重建而失效，失效时重新扫描绑定
+            if (i >= powderButtons.Count || powderButtons[i] == null || powderButtons[i].gameObject == null)
+            {
+                RefreshPowderButtons();
+                if (i >= powderButtons.Count || powderButtons[i] == null)
+                {
+                    MelonLogger.Error($"[GunSystem] SelectPowder: button {i} invalid after refresh");
+                    yield break;
+                }
+            }
+            yield return FcsSceneInteractor.WaitAndClick(powderButtons[i]!);
+        }
+    }
+
+    // 重新扫描装药按钮（PowderChargeController 下的 Button Dispencer）。
+    private void RefreshPowderButtons()
+    {
+        powderButtons.Clear();
+        var gunSystem = GameObject.Find("Gun System " + _surfix)?.transform;
+        var reloadingConsole = gunSystem?.Find("--Reloading Console");
+        var powderController = reloadingConsole?.Find("PowderChargeController");
+        if (powderController == null) return;
+        for (var i = 0; i < powderController.childCount; ++i)
+        {
+            var child = powderController.GetChild(i);
+            if (!child.name.StartsWith("Button Dispencer")) continue;
+            var button = child.GetComponent<LookAtTarget>();
+            if (button != null) powderButtons.Add(button);
+        }
+    }
+
+    public IEnumerator LoadPowder(int count)
+    {
+        // 推药杆引用可能因 reload 重建而失效，重新绑定
+        if (loadPowderButton == null || loadPowderButton.gameObject == null)
+        {
+            var gunSystem = GameObject.Find("Gun System " + _surfix)?.transform;
+            var reloadingConsole = gunSystem?.Find("--Reloading Console");
+            loadPowderButton = reloadingConsole?.FindChild("Universal Button Charge Rammer (1)")
+                ?.GetComponent<LookAtTarget>();
+            if (loadPowderButton == null)
+            {
+                MelonLogger.Error($"[GunSystem] LoadPowder: rammer button missing");
+                yield break;
+            }
+        }
+        yield return SelectPowder(count);
+        yield return FcsSceneInteractor.WaitAndClick(loadPowderButton!);
+    }
+
+    public bool HaveBulletInCylinder(BulletType type)
+    {
+        RefreshBullets();
+        return bullets.Contains(type.ToString());
+    }
+
+    public bool HaveEmptyShellInCylinder()
+    {
+        RefreshBullets();
+        return bullets.Contains(null);
+    }
+
+    public IEnumerator WaitBackToIdle()
+    {
+        // 保留原来的 13 秒最小恢复窗口，但同时要求正式版装填机构真正结束工作。
+        // 这样下一任务不会只因为炮管停止运动就过早进入装填。
+        var minimumRecoveryUntil = Time.realtimeSinceStartup + MinimumPostShotRecoverySeconds;
+        while (gunController != null)
+        {
+            var minimumDelayDone = Time.realtimeSinceStartup >= minimumRecoveryUntil;
+            var mechanismReady = reloadController == null || !reloadController.working;
+            var breechReady = !gunController.ExternalReloadLoweringLocked;
+            var motionReady = gunController.elevationChangeVelocity == 0;
+            if (minimumDelayDone && mechanismReady && breechReady && motionReady)
+                yield break;
+
+            yield return new WaitForSeconds(0.1f);
+        }
+        yield return new WaitForSeconds(13);
+    }
+
+    public IEnumerator WaitFire()
+    {
+        while (gunController != null && !gunController.pendingReload)
+        {
+            yield return new WaitForSeconds(0.1f);
+        }
+    }
+
+    public int RemainingCharges()
+    {
+        if (remainingCharges == null) return 0;
+        return (int)remainingCharges.CurrentNumber;
+    }
+
+}
